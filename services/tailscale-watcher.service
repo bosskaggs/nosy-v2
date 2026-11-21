@@ -1,0 +1,11 @@
+[Unit]
+Description=Tailscale Watcher Service
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/tailscale-watcher.py
+Restart=always
+User=netops
+
+[Install]
+WantedBy=multi-user.target

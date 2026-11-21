@@ -1,0 +1,11 @@
+[Unit]
+Description=LAN Watcher Service
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/nosyneighbour/lan/lan-watcher.py
+User=netops
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

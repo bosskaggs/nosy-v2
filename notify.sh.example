@@ -1,0 +1,7 @@
+#!/bin/bash
+
+curl -s \
+  -F "token=YOUR_PUSHOVER_TOKEN" \
+  -F "user=YOUR_PUSHOVER_USER" \
+  -F "message=$1" \
+  https://api.pushover.net/1/messages.json

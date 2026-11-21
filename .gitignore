@@ -1,0 +1,15 @@
+# Runtime state
+*.json
+
+# Secrets
+notify.sh
+
+# Python
+__pycache__/
+*.pyc
+
+# Logs
+*.log
+
+# Backups
+*.bak
