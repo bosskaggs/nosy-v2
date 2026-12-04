@@ -1,138 +1,123 @@
-Nosy v2
-Lightweight LAN and Tailnet monitoring with memory, alerts, and zero nonsense.
+# Nosy v2
 
-Nosy began as a simple Tailscale presence watcher and evolved into a network awareness platform capable of monitoring both Tailnet nodes and local LAN devices.
+> Lightweight LAN and Tailnet monitoring with memory, alerts, and zero nonsense.
 
-Designed for homelabs, makers, IT professionals, and infrastructure tinkerers, Nosy continuously watches your environment and alerts only when something new appears.
+Nosy began as a simple Tailscale presence watcher and evolved into a network awareness platform capable of monitoring both Layer-3 Tailnet nodes and Layer-2 local LAN devices.
 
-No database.
+Designed for homelabs, makers, IT professionals, and infrastructure tinkerers, Nosy continuously monitors your environment and alerts only when state changes or unknown devices appear.
 
-No web stack.
+* **No database**
+* **No web stack**
+* **No cloud dependencies**
+* **Just Python 3, systemd, and vigilance**
 
-No cloud dependency.
+---
 
-Just Python, systemd, and vigilance.
+## Key Features
 
-Features
-Tailnet Monitoring
-Monitors Tailscale node status
-Detects node online events
-Detects node offline events
-Alerts using Pushover
-Persists state across reboots
-LAN Monitoring
-Scans local network using arp-scan
-Resolves hostnames when available
-Identifies device vendors from MAC OUIs
-Maintains known device memory
-Detects previously unseen devices
-Sends real-time Pushover notifications
-Reliability
-systemd managed
-Automatic startup on boot
-Reboot persistent
-JSON state tracking
-Zero external databases
-Architecture
-Tailnet
+* **Tailnet Presence Watching:** Tracks online/offline status changes for Tailscale nodes in real time.
+* **Anti-Flap LAN Scanning:** Uses `arp-scan` on local physical interfaces with built-in hysteresis buffer (consecutive online detection) to eliminate false alerts from aggressive Wi-Fi power-save sleep cycles (smart plugs, Fire TVs, mobile devices).
+* **Vendor Auto-Classification:** Automatically categorizes recognized IoT OUIs (Texas Instruments, Amazon, Espressif, Tuya) to log state silently without sending noisy notifications.
+* **State & Memory Engine:** Maintains local JSON state tracking so it remembers previously seen devices across system reboots.
+* **Modular Notifications:** Dispatches real-time alerts via Pushover via a clean executable wrapper (`notify.sh`).
 
-tailscale-watcher.py
+---
 
-tailscale_state.json
+## System Architecture
+             ┌────────────────────────┐
+             │  Tailnet Watcher Daemon│
+             │  (tailscale-watcher)   │
+             └───────────┬────────────┘
+                         │
+   ┌─────────────────────┼─────────────────────┐
+   ▼                     ▼                     ▼
+┌──────────────┐    ┌─────────────────┐   ┌────────────────┐
+│tailscale.py  │    │tailscale_state  │   │   notify.sh    │
+│ (L3 Engine)  │    │     (.json)     │   │  (Pushover)    │
+└──────────────┘    └─────────────────┘   └───────▲────────┘
+│
+┌─────────────────────┬────────────────────┘
+▼                     ▼
+┌──────────────┐    ┌─────────────────┐   ┌────────────────┐
+│lan-watcher.py│    │ lan_state.json  │   │ device_aliases │
+│ (L2 Engine)  │    │ known_devices   │   │    (.json)     │
+└──────────────┘    └─────────────────┘   └────────────────┘
+▲
+┌───────────┴────────────┐
+│    LAN Watcher Daemon  │
+│      (lan-watcher)     │
+└────────────────────────┘
 
-Pushover
 
-LAN
+## Component Breakdown (^^i'll fix it ater^^)
 
-lan-watcher.py
+| Component | Description |
+| :--- | :--- |
+| `lan-watcher.py` | Layer-2 `arp-scan` engine with OUI classification and anti-flap logic. |
+| `tailscale-watcher.py` | Layer-3 presence watcher for active Tailnet nodes. |
+| `device_aliases.json` | Custom MAC-to-Name and Category mapping (`IoT`, `Mobile`, `Infrastructure`). |
+| `notify.sh.example` | Template for your Pushover user/app key credentials. Rename to `notify.sh`. |
 
-known_devices.json
+---
 
-lan_state.json
+## Requirements & Prerequisites
 
-Pushover
+* **OS:** Linux (Debian/Raspberry Pi OS recommended) running `systemd`.
+* **Hardware:** Physical Network Interface Card (NIC) required for Layer-2 `arp-scan` raw socket probing. *(Promiscuous MAC scanning will not work reliably on virtual bridges/hypervisor VNICs)*.
+* **Dependencies:** `python3`, `arp-scan`, `sudo` privileges.
+* **Optional:** `tailscale` CLI (for Tailnet node monitoring), Pushover account.
 
-Components
-tailscale-watcher.py
-Monitors Tailscale node presence and reports status changes.
+---
 
-lan-watcher.py
-Monitors LAN devices and identifies new arrivals.
+## Installation & Deployment
 
-notify.sh
-Notification handler.
+### 1. Clone Repository & Setup Directory Structure
+```bash
+git clone [https://github.com/bosskaggs/nosy-v2.git](https://github.com/bosskaggs/nosy-v2.git) ~/nosy-v2
+sudo mkdir -p /opt/nosyneighbour/lan /opt/nosyneighbour/tailscale
+2. Configure Notification Wrapper
+Bash
+cp ~/nosy-v2/notify.sh.example ~/nosy-v2/notify.sh
+chmod +x ~/nosy-v2/notify.sh
+# Edit notify.sh and insert your Pushover API credentials
+3. Deploy Production Symlinks
+Bash
+sudo ln -s ~/nosy-v2/lan-watcher.py /opt/nosyneighbour/lan/lan-watcher.py
+sudo ln -s ~/nosy-v2/tailscale-watcher.py /opt/nosyneighbour/tailscale/tailscale-watcher.py
+sudo ln -s ~/nosy-v2/notify.sh /opt/nosyneighbour/notify.sh
+4. Enable & Start Services
+Bash
+sudo cp ~/nosy-v2/services/*.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now lan-watcher.service tailscale-watcher.service
+Security & Exclusion Rules
+The following local configuration files are intentionally git-ignored to keep sensitive network inventory, credentials, and MAC maps out of version control:
 
-Not included in repository.
+notify.sh (Contains Pushover API tokens)
 
-A template is provided as:
+known_devices.json (Local network inventory)
 
-notify.sh.example
+lan_state.json & tailscale_state.json (Runtime state memory)
 
-Requirements
-Python 3
-systemd
-arp-scan
-Tailscale (optional)
-Pushover account
-Installation
-Clone repository.
-
-Install requirements.
-
-Deploy service files:
-
-services/tailscale-watcher.service
-services/lan-watcher.service
-Copy:
-
-notify.sh.example
-to:
-
-notify.sh
-and insert your own Pushover credentials.
-
-Enable services:
-
-sudo systemctl enable tailscale-watcher
-sudo systemctl enable lan-watcher
-Start services:
-
-sudo systemctl start tailscale-watcher
-sudo systemctl start lan-watcher
-Security
-The following files are intentionally excluded from source control:
-
-notify.sh
-known_devices.json
-lan_state.json
-tailscale_state.json
-These files may contain environment-specific data, credentials, or network inventory information.
-
-Design Philosophy
-Nosy is intentionally small.
-
-It exists to answer a simple question:
-
-"What changed?"
-
-Alert fatigue is the enemy.
-
-Nosy remembers what it has already seen and only speaks when something deserves attention.
+device_aliases.json (Custom MAC mapping overrides)
 
 Version History
-v1
-Tailnet monitoring
-Pushover integration
-v2
-LAN monitoring
-Hostname discovery
-Vendor discovery
-Known device memory
-systemd deployment
-Reboot persistence
+v2.2-rc2 (Current): Introduced anti-flap consecutive online hysteresis engine (REQUIRED_ONLINE_CONSECUTIVE), vendor OUI auto-classification (TI, Amazon, Espressif), and single-source symlink architecture.
+
+v2.0: Added Layer-2 LAN scanning via arp-scan, vendor identification, known-device memory, and systemd service management.
+
+v1.0: Initial Tailnet node presence tracker with Pushover alert pipeline.
+
 License
-MIT
+MIT © Built during the ReBoot Labs era. Stay curious.
 
-Built during the ReBoot Labs era.
 
-Stay curious.
+***
+
+### What Changed from the Original:
+1. **Removed Redundancy:** Replaced repeating lines across "Tailnet", "LAN", and "Reliability" with a clean **Key Features** bullet set and a single **Component Breakdown** table.
+2. **Clarified Architecture:** Added a visual ASCII flowchart mapping the dual daemons (`tailscale-watcher` & `lan-watcher`) into state storage and `notify.sh`.
+3. **Hardened Prerequisites:** Added explicit notice about **physical hardware NIC requirements** for `arp-scan` raw packet capture.
+4. **Updated Version History:** Brought release notes up to date with your **v2.2-rc2 anti-flap & OUI auto-classification engine**.
+
+
