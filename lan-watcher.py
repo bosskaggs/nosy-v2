@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-
-import json
 import os
+import json
 import re
 import subprocess
 import time
@@ -11,15 +10,13 @@ KNOWN_FILE = "/opt/nosyneighbour/lan/known_devices.json"
 ALIAS_FILE = "/opt/nosyneighbour/lan/device_aliases.json"
 NOTIFY_SCRIPT = "/opt/nosyneighbour/notify.sh"
 
-# 200s poll * 6 misses = 20-minute offline buffer (reduces sleep/scan blips)
 POLL_INTERVAL = 200
 OFFLINE_THRESHOLD = 6
-COOLDOWN_PERIOD = 60  # 1 minute
+REQUIRED_ONLINE_CONSECUTIVE = 2  # Requires 2 consecutive online scans to trigger RECONNECTED alert
 
 def notify(message):
     print(f"\n--- NOTIFICATION ---\n{message}\n--------------------")
     subprocess.run([NOTIFY_SCRIPT, message])
-
 
 def load_json(filepath):
     if not os.path.exists(filepath):
@@ -30,198 +27,136 @@ def load_json(filepath):
         except Exception:
             return {}
 
-
 def save_json(filepath, data):
     with open(filepath, "w") as f:
         json.dump(data, f, indent=2)
 
-
-def get_mdns_hostname(ip):
-    """Fallback: Query mDNS for .local names if standard DNS fails."""
-    try:
-        res = subprocess.run(
-            ["avahi-resolve-host-by-addr", ip],
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-        if res.returncode == 0 and res.stdout:
-            # Output format: "192.168.1.7   hostname.local"
-            parts = res.stdout.strip().split()
-            if len(parts) >= 2:
-                return parts[1].removesuffix(".local")
-    except Exception:
-        pass
-    return ""
-
+def auto_classify_vendor(vendor):
+    v = vendor.lower()
+    iot_keywords = ["texas instruments", "amazon", "espressif", "tuya", "shenzhen", "roku", "sonos", "broadlink"]
+    if any(k in v for k in iot_keywords):
+        return "IoT"
+    return "Unknown"
 
 def resolve_identity(mac, ip, vendor, known_entry=None):
-    """Priority: Alias -> Cached Hostname -> DNS Hostname -> mDNS -> Vendor -> MAC"""
     aliases = load_json(ALIAS_FILE)
     known_entry = known_entry or {}
+    
+    alias_info = aliases.get(mac, {})
+    if isinstance(alias_info, dict):
+        display_name = alias_info.get("name", known_entry.get("display_name", vendor or mac))
+        category = alias_info.get("category", auto_classify_vendor(vendor))
+        allow_alerts = alias_info.get("alert", True)
+    else:
+        display_name = alias_info or known_entry.get("display_name", vendor or mac)
+        category = auto_classify_vendor(vendor)
+        allow_alerts = True
 
-    category = "Unknown"
-    allow_alerts = True
-    alias_name = None
+    return display_name, allow_alerts, category
 
-    # 1. Check custom alias
-    if mac in aliases:
-        if isinstance(aliases[mac], dict):
-            alias_name = aliases[mac].get("name", mac)
-            allow_alerts = aliases[mac].get("alert", True)
-            category = aliases[mac].get("category", "Unknown")
-        else:
-            alias_name = aliases[mac]
-
-    # Reuse previously resolved hostname
-    hostname = known_entry.get("hostname", "")
-
-    # 2. Check Router/DNS
-    if not hostname:
-        try:
-            res = subprocess.run(
-                ["getent", "hosts", ip], capture_output=True, text=True, timeout=2
-            )
-            if res.returncode == 0 and res.stdout:
-                parts = res.stdout.strip().split()
-                if len(parts) >= 2:
-                    candidate = parts[1].replace(".fios-router.home", "")
-                    if candidate != ip:
-                        hostname = candidate
-        except Exception:
-            pass
-
-    # 3. Check mDNS fallback
-    if not hostname:
-        hostname = get_mdns_hostname(ip)
-
-    display_name = alias_name if alias_name else (hostname if hostname else f"{vendor} ({ip})")
-    return hostname, display_name, allow_alerts, category
-
-
-def scan_lan(known=None):
-    known = known or {}
-    cmd = [
-        "sudo",
-        "/usr/sbin/arp-scan",
-        "--ouifile=/usr/share/arp-scan/ieee-oui.txt",
-        "--localnet",
-    ]
-
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        raise RuntimeError(f"arp-scan failed: {result.stderr}")
-
-    devices = {}
-    for line in result.stdout.splitlines():
-        match = re.match(
-            r"(\d+\.\d+\.\d+\.\d+)\s+([0-9a-f:]+)\s+(.+)", line, re.IGNORECASE
-        )
-        if match:
-            ip = match.group(1)
-            mac = match.group(2).upper()
-            vendor = match.group(3).strip()
-
-            hostname, name, allow_alerts, category = resolve_identity(
-                mac, ip, vendor, known.get(mac)
-            )
-
-            devices[mac] = {
+def scan_lan(known):
+    cmd = ["sudo", "/usr/sbin/arp-scan", "--ouifile=/usr/share/arp-scan/ieee-oui.txt", "--localnet"]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    
+    current = {}
+    for line in res.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            ip, mac = parts[0].strip(), parts[1].strip().upper()
+            if not re.match(r"^([0-9A-FA-F]{2}:){5}[0-9A-FA-F]{2}$", mac):
+                continue
+            vendor = parts[2].strip() if len(parts) >= 3 else "Unknown"
+            display_name, allow_alerts, category = resolve_identity(mac, ip, vendor, known.get(mac))
+            current[mac] = {
                 "ip": ip,
                 "vendor": vendor,
-                "hostname": hostname,
-                "display_name": name,
+                "display_name": display_name,
                 "allow_alerts": allow_alerts,
-                "category": category,
+                "category": category
             }
+    return current
 
-    return devices
+def main():
+    print("Nosy LAN watcher v2.2 (Anti-Flap Engine) online.")
+    while True:
+        try:
+            known = load_json(KNOWN_FILE)
+            previous = load_json(STATE_FILE)
+            current = scan_lan(known)
 
+            # 1. NEW DEVICE DISCOVERY
+            for mac, info in current.items():
+                if mac not in known:
+                    if info["allow_alerts"]:
+                        msg = (f"[LAN] NEW DEVICE DISCOVERED\n"
+                               f"Name: {info['display_name']}\n"
+                               f"IP: {info['ip']}\n"
+                               f"Vendor: {info['vendor']}\n"
+                               f"MAC: {mac}")
+                        notify(msg)
+                    known[mac] = info
 
-print("Nosy LAN watcher v2.1 online.")
+            state = {}
 
-while True:
-    try:
-        known = load_json(KNOWN_FILE)
-        previous = load_json(STATE_FILE)
-        current = scan_lan(known)
+            # 2. PROCESS ACTIVE/ONLINE DEVICES
+            for mac, info in current.items():
+                old = previous.get(mac, {})
+                was_offline = old.get("online") is False
+                prev_consecutive = old.get("consecutive_online", 0)
+                current_consecutive = prev_consecutive + 1
 
-        # 1. NEW DEVICES DISCOVERY
-        for mac, info in current.items():
-            if mac not in known:
-                if info["allow_alerts"]:
-                    msg = (
-                        f"[LAN] NEW DEVICE DISCOVERED\n"
-                        f"Name: {info['display_name']}\n"
-                        f"IP: {info['ip']}\n"
-                        f"Vendor: {info['vendor']}\n"
-                        f"MAC: {mac}"
-                    )
-                    notify(msg)
-                known[mac] = info
+                if was_offline and current_consecutive >= REQUIRED_ONLINE_CONSECUTIVE:
+                    if info.get("allow_alerts") and info.get("category") != "IoT":
+                        notify(f"[LAN] DEVICE RECONNECTED\n"
+                               f"Name: {info['display_name']}\n"
+                               f"IP: {info['ip']}\n"
+                               f"MAC: {mac}")
+                    was_offline = False
 
-        state = {}
+                state[mac] = {
+                    **info,
+                    "online": False if was_offline else True,
+                    "misses": 0,
+                    "consecutive_online": current_consecutive
+                }
 
-        # 2. PROCESS ACTIVE/ONLINE DEVICES
-        for mac, info in current.items():
-            old = previous.get(mac)
-            was_offline = old is not None and old.get("online") is False
+            # 3. PROCESS MISSING DEVICES
+            for mac, old in previous.items():
+                if mac in current:
+                    continue
 
-            # Only notify if alerts are allowed AND the device is not marked as silent IoT
-            if was_offline:
-                if info.get("allow_alerts") and info.get("category") != "IoT":
-                    notify(
-                        f"[LAN] DEVICE RECONNECTED\n"
-                        f"Name: {info['display_name']}\n"
-                        f"IP: {info['ip']}\n"
-                        f"MAC: {mac}"
-                    )
+                misses = old.get("misses", 0) + 1
+                online = old.get("online", True)
 
-            state[mac] = {
-                **info,
-                "online": True,
-                "misses": 0,  # Reset misses clean on active scan
-            }
+                if online and misses >= OFFLINE_THRESHOLD:
+                    if old.get("allow_alerts", True) and old.get("category") != "IoT":
+                        notify(f"[LAN] DEVICE OFFLINE\n"
+                               f"Name: {old.get('display_name', 'Unknown')}\n"
+                               f"IP: {old.get('ip', 'Unknown')}\n"
+                               f"MAC: {mac}")
+                    online = False
 
-        # 3. PROCESS MISSING DEVICES
-        for mac, old in previous.items():
-            if mac in current:
-                continue
+                state[mac] = {
+                    "ip": old.get("ip"),
+                    "vendor": old.get("vendor"),
+                    "display_name": old.get("display_name"),
+                    "allow_alerts": old.get("allow_alerts", True),
+                    "online": online,
+                    "misses": misses,
+                    "consecutive_online": 0,
+                    "category": old.get("category", "Unknown")
+                }
 
-            misses = old.get("misses", 0) + 1
-            online = old.get("online", True)
+            save_json(STATE_FILE, state)
+            save_json(KNOWN_FILE, known)
 
-            # Trigger offline transition ONLY ONCE when threshold is reached
-            if online and misses >= OFFLINE_THRESHOLD:
-                if old.get("allow_alerts", True) and old.get("category") != "IoT":
-                    notify(
-                        f"[LAN] DEVICE OFFLINE\n"
-                        f"Name: {old.get('display_name', 'Unknown')}\n"
-                        f"IP: {old.get('ip', 'Unknown')}\n"
-                        f"MAC: {mac}"
-                    )
-                online = False
+            online_count = len([x for x in state.values() if x.get("online")])
+            print(f"Cycle complete. {online_count} online / {len(state)} total.")
 
-            state[mac] = {
-                "ip": old.get("ip"),
-                "vendor": old.get("vendor"),
-                "hostname": old.get("hostname", ""),
-                "display_name": old.get("display_name"),
-                "allow_alerts": old.get("allow_alerts", True),
-                "online": online,
-                "misses": misses,
-                "category": old.get("category", "Unknown")
-            }
+        except Exception as e:
+            notify(f"LAN watcher error: {e}")
 
-        save_json(STATE_FILE, state)
-        save_json(KNOWN_FILE, known)
+        time.sleep(POLL_INTERVAL)
 
-        online_count = len([x for x in state.values() if x.get("online")])
-        print(f"Cycle complete. {online_count} online / {len(state)} total.")
-
-    except Exception as e:
-        message = f"LAN watcher error: {e}"
-        notify(message)
-
-    time.sleep(POLL_INTERVAL)
-    
+if __name__ == "__main__":
+    main()
